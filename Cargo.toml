@@ -1,9 +1,10 @@
 [package]
 repository = "https://github.com/SuperInstance/ternary-steganography"
 name = "ternary-steganography"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
+exclude = ["AGENT.md", "AGENTS.md", "CLAUDE.md", "memory/", ".gcconfig", "target/"]
 description = "Hide information in ternary strategy noise: encode/decode messages in strategy patterns"
 keywords = ["steganography", "ternary", "encoding", "hidden", "strategy"]
 categories = ["algorithms", "encoding"]

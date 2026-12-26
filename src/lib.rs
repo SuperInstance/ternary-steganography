@@ -5,6 +5,13 @@
 //! Encode and decode messages within ternary strategy patterns using
 //! various steganographic techniques: bit embedding, pattern encoding,
 //! frequency modulation, and statistical steganography.
+//!
+//! This hides nothing from someone who looks at the statistics, and encrypts
+//! nothing.
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 /// A ternary value: -1, 0, +1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,11 +69,10 @@ impl TernarySequence {
         TernarySequence { trits }
     }
 
+    /// Values other than -1, 0 and 1 are left out.
     pub fn from_i8(values: &[i8]) -> Self {
         TernarySequence {
-            trits: values.iter()
-                .filter_map(|&v| Trit::from_i8(v))
-                .collect(),
+            trits: values.iter().filter_map(|&v| Trit::from_i8(v)).collect(),
         }
     }
 
@@ -112,7 +118,9 @@ pub struct BitEmbedder {
 
 impl BitEmbedder {
     pub fn new(bits_per_trit: usize) -> Self {
-        BitEmbedder { _bits_per_trit: bits_per_trit.min(1) }
+        BitEmbedder {
+            _bits_per_trit: bits_per_trit.min(1),
+        }
     }
 
     /// Encode bytes into a ternary sequence carrier
@@ -138,6 +146,9 @@ impl BitEmbedder {
 
     /// Decode bytes from an encoded ternary sequence
     pub fn decode(&self, encoded: &TernarySequence, byte_count: usize) -> Option<Vec<u8>> {
+        if byte_count > encoded.len() / 8 {
+            return None;
+        }
         let mut result = Vec::with_capacity(byte_count);
         let mut bit_idx = 0;
 
@@ -164,99 +175,82 @@ pub struct PatternEncoder {
 }
 
 impl PatternEncoder {
+    /// `pattern_len` is kept within 2..=13; 13 trits hold any `char`.
     pub fn new(pattern_len: usize) -> Self {
-        PatternEncoder { pattern_len: pattern_len.max(2) }
+        PatternEncoder {
+            pattern_len: pattern_len.clamp(2, 13),
+        }
     }
 
-    /// Encode a string message as ternary patterns
-    pub fn encode(&self, message: &str) -> TernarySequence {
+    /// Encode a message, or `None` if a character needs more than
+    /// `pattern_len` trits.
+    pub fn encode(&self, message: &str) -> Option<TernarySequence> {
         let mut trits = Vec::new();
         for ch in message.chars() {
-            let code = ch as u32;
-            // Convert character code to balanced ternary
-            let ternary = Self::to_base3(code, self.pattern_len);
-            trits.extend_from_slice(&ternary);
+            trits.extend(Self::to_base3(ch as u32, self.pattern_len)?);
         }
-        TernarySequence::new(trits)
+        Some(TernarySequence::new(trits))
     }
 
-    /// Decode ternary patterns back to a string
-    pub fn decode(&self, encoded: &TernarySequence) -> String {
-        let mut result = String::new();
-        let chunks = encoded.trits.chunks(self.pattern_len);
-        for chunk in chunks {
-            let code = Self::from_base3(chunk);
-            if let Some(ch) = char::from_u32(code) {
-                result.push(ch);
-            }
+    /// Decode a string, or `None` if the trits are not whole characters.
+    pub fn decode(&self, encoded: &TernarySequence) -> Option<String> {
+        if !encoded.len().is_multiple_of(self.pattern_len) {
+            return None;
         }
-        result
+        encoded
+            .trits
+            .chunks(self.pattern_len)
+            .map(|chunk| char::from_u32(Self::from_base3(chunk)))
+            .collect()
     }
 
-    /// Hide encoded message within a carrier by replacing specific positions
+    /// Hide a message at the given positions. `None` if there are too few
+    /// positions, or one is repeated or outside the carrier.
     pub fn stego_encode(
         &self,
         carrier: &TernarySequence,
         message: &str,
         positions: &[usize],
     ) -> Option<TernarySequence> {
-        let encoded = self.encode(message);
-        if encoded.len() > positions.len() {
+        let encoded = self.encode(message)?;
+        let used = positions.get(..encoded.len())?;
+        let mut seen = std::collections::HashSet::new();
+        if !used.iter().all(|&p| p < carrier.len() && seen.insert(p)) {
             return None;
         }
         let mut result = carrier.clone();
-        for (i, &pos) in positions.iter().enumerate() {
-            if i >= encoded.len() {
-                break;
-            }
-            if pos < result.len() {
-                result.set(pos, encoded.get(i)?);
-            }
+        for (&pos, &trit) in used.iter().zip(&encoded.trits) {
+            result.set(pos, trit);
         }
         Some(result)
     }
 
-    /// Extract a hidden message from specific positions
+    /// Extract `char_count` characters from the given positions.
     pub fn stego_decode(
         &self,
         carrier: &TernarySequence,
         positions: &[usize],
         char_count: usize,
     ) -> Option<String> {
-        let mut trits = Vec::new();
-        for &pos in positions {
-            if pos < carrier.len() {
-                trits.push(carrier.get(pos)?);
-            }
-        }
-        let seq = TernarySequence::new(trits);
-        // Truncate to expected length
-        let needed = char_count * self.pattern_len;
-        let truncated: Vec<Trit> = seq.trits.into_iter().take(needed).collect();
-        let seq = TernarySequence::new(truncated);
-        Some(self.decode(&seq))
+        let used = positions.get(..char_count.checked_mul(self.pattern_len)?)?;
+        let trits = used
+            .iter()
+            .map(|&p| carrier.get(p))
+            .collect::<Option<Vec<_>>>()?;
+        self.decode(&TernarySequence::new(trits))
     }
 
-    fn to_base3(mut value: u32, len: usize) -> Vec<Trit> {
-        let mut digits = Vec::new();
-        while value > 0 {
-            digits.push(Trit::from_digit((value % 3) as u8).unwrap_or(Trit::Neg));
+    fn to_base3(mut value: u32, len: usize) -> Option<Vec<Trit>> {
+        let mut digits = vec![Trit::Neg; len]; // digit 0
+        for slot in digits.iter_mut().rev() {
+            *slot = Trit::from_digit((value % 3) as u8)?;
             value /= 3;
         }
-        while digits.len() < len {
-            digits.push(Trit::Neg); // digit 0
-        }
-        digits.truncate(len);
-        digits.reverse();
-        digits
+        (value == 0).then_some(digits)
     }
 
     fn from_base3(trits: &[Trit]) -> u32 {
-        let mut value = 0u32;
-        for &trit in trits {
-            value = value * 3 + trit.digit() as u32;
-        }
-        value
+        trits.iter().fold(0, |v, &t| v * 3 + t.digit() as u32)
     }
 }
 
@@ -268,69 +262,76 @@ pub struct FrequencyModulator {
 }
 
 impl FrequencyModulator {
+    /// `window_size` is kept within 3..=65536. A window can carry
+    /// `(n + 1) * (n + 2) / 2` different values, so 22 trits hold any byte.
     pub fn new(window_size: usize) -> Self {
-        FrequencyModulator { window_size: window_size.max(3) }
+        FrequencyModulator {
+            window_size: window_size.clamp(3, 1 << 16),
+        }
     }
 
-    /// Encode a byte into a window by adjusting trit frequencies
-    pub fn encode_byte(&self, byte: u8) -> Vec<Trit> {
-        let mut trits = Vec::with_capacity(self.window_size);
-        // Distribute trits based on byte value
-        let neg_count = ((byte as usize) % self.window_size).min(self.window_size);
-        let pos_count = ((byte as usize / 3) % self.window_size).min(self.window_size.saturating_sub(neg_count));
-        let zero_count = self.window_size - neg_count - pos_count;
-
-        for _ in 0..neg_count {
-            trits.push(Trit::Neg);
+    /// A window whose counts of `Neg`, `Zero` and `Pos` name `byte`, or `None`
+    /// if the window is too short for that value.
+    pub fn encode_byte(&self, byte: u8) -> Option<Vec<Trit>> {
+        let n = self.window_size;
+        // Number the count pairs by Neg count, then by Pos count.
+        let mut rest = byte as usize;
+        for neg in 0..=n {
+            let row = n - neg + 1;
+            if rest < row {
+                let mut trits = vec![Trit::Neg; neg];
+                trits.resize(n - rest, Trit::Zero);
+                trits.resize(n, Trit::Pos);
+                return Some(trits);
+            }
+            rest -= row;
         }
-        for _ in 0..zero_count {
-            trits.push(Trit::Zero);
-        }
-        for _ in 0..pos_count {
-            trits.push(Trit::Pos);
-        }
-        trits
+        None
     }
 
-    /// Decode a byte from a window of trits
-    pub fn decode_byte(&self, trits: &[Trit]) -> u8 {
-        let neg_count = trits.iter().filter(|&&t| t == Trit::Neg).count();
-        let pos_count = trits.iter().filter(|&&t| t == Trit::Pos).count();
-        ((neg_count + pos_count * 3) % 256) as u8
+    /// Read a byte from one window, or `None` if it does not hold one.
+    pub fn decode_byte(&self, trits: &[Trit]) -> Option<u8> {
+        let n = self.window_size;
+        if trits.len() != n {
+            return None;
+        }
+        let neg = trits.iter().filter(|&&t| t == Trit::Neg).count();
+        let pos = trits.iter().filter(|&&t| t == Trit::Pos).count();
+        // Every row before `neg` holds at least one value.
+        if neg >= 256 {
+            return None;
+        }
+        let before: usize = (0..neg).map(|i| n - i + 1).sum();
+        u8::try_from(before + pos).ok()
     }
 
     /// Encode data into a carrier sequence using frequency windows
     pub fn encode(&self, carrier: &TernarySequence, data: &[u8]) -> Option<TernarySequence> {
-        let needed = data.len() * self.window_size;
-        if needed > carrier.len() {
+        if data.len() > carrier.len() / self.window_size {
             return None;
         }
 
         let mut result = carrier.clone();
         for (i, &byte) in data.iter().enumerate() {
-            let window = self.encode_byte(byte);
             let offset = i * self.window_size;
-            for (j, trit) in window.iter().enumerate() {
-                result.set(offset + j, *trit);
+            for (j, trit) in self.encode_byte(byte)?.into_iter().enumerate() {
+                result.set(offset + j, trit);
             }
         }
         Some(result)
     }
 
-    /// Decode data from a carrier sequence
-    pub fn decode(&self, carrier: &TernarySequence, byte_count: usize) -> Vec<u8> {
-        let mut result = Vec::with_capacity(byte_count);
-        for i in 0..byte_count {
-            let offset = i * self.window_size;
-            if offset + self.window_size > carrier.len() {
-                break;
-            }
-            let window: Vec<Trit> = (offset..offset + self.window_size)
-                .filter_map(|j| carrier.get(j))
-                .collect();
-            result.push(self.decode_byte(&window));
+    /// Decode `byte_count` bytes, or `None` if the carrier does not hold them.
+    pub fn decode(&self, carrier: &TernarySequence, byte_count: usize) -> Option<Vec<u8>> {
+        if byte_count > carrier.len() / self.window_size {
+            return None;
         }
-        result
+        carrier
+            .trits
+            .chunks(self.window_size)
+            .take(byte_count)
+            .map(|w| self.decode_byte(w))
+            .collect()
     }
 }
 
@@ -343,7 +344,9 @@ pub struct StatisticalStego {
 
 impl StatisticalStego {
     pub fn new(block_size: usize) -> Self {
-        StatisticalStego { block_size: block_size.max(3) }
+        StatisticalStego {
+            block_size: block_size.max(3),
+        }
     }
 
     /// Compute statistics of a ternary block
@@ -363,22 +366,14 @@ impl StatisticalStego {
         if block.len() < self.block_size {
             return;
         }
-        // If bit is 1, ensure more Pos than Neg; if 0, ensure more Neg than Pos
-        match bit {
-            0 => {
-                // Ensure at least half are Neg
-                for i in 0..block.len() / 2 {
-                    block[i] = Trit::Neg;
-                }
-            }
-            1 => {
-                // Ensure at least half are Pos
-                for i in 0..block.len() / 2 {
-                    block[i] = Trit::Pos;
-                }
-            }
-            _ => {}
-        }
+        // A strict majority decides the bit whatever the rest of the block holds.
+        let value = match bit {
+            0 => Trit::Neg,
+            1 => Trit::Pos,
+            _ => return,
+        };
+        let majority = block.len() / 2 + 1;
+        block[..majority].fill(value);
     }
 
     /// Decode a bit from block statistics
@@ -393,45 +388,43 @@ impl StatisticalStego {
 
     /// Encode bytes into carrier using statistical modulation
     pub fn encode(&self, carrier: &TernarySequence, data: &[u8]) -> Option<TernarySequence> {
-        let bits_needed = data.len() * 8;
-        if bits_needed * self.block_size > carrier.len() {
+        if !self.fits(data.len(), carrier.len()) {
             return None;
         }
 
         let mut trits = carrier.trits.clone();
-        for (byte_idx, &byte) in data.iter().enumerate() {
-            for bit_idx in 0..8 {
-                let bit = (byte >> (7 - bit_idx)) & 1;
-                let offset = (byte_idx * 8 + bit_idx) * self.block_size;
-                let end = (offset + self.block_size).min(trits.len());
-                if offset < trits.len() {
-                    self.encode_bit(&mut trits[offset..end], bit);
-                }
-            }
+        let bits = data
+            .iter()
+            .flat_map(|&byte| (0..8).rev().map(move |shift| (byte >> shift) & 1));
+        for (block, bit) in trits.chunks_mut(self.block_size).zip(bits) {
+            self.encode_bit(block, bit);
         }
         Some(TernarySequence::new(trits))
     }
 
-    /// Decode bytes from a statistically encoded sequence
-    pub fn decode(&self, encoded: &TernarySequence, byte_count: usize) -> Vec<u8> {
-        let mut result = Vec::with_capacity(byte_count);
-        for byte_idx in 0..byte_count {
-            let mut byte = 0u8;
-            for bit_idx in 0..8 {
-                let offset = (byte_idx * 8 + bit_idx) * self.block_size;
-                let end = (offset + self.block_size).min(encoded.len());
-                if offset >= encoded.len() {
-                    break;
-                }
-                let block: Vec<Trit> = (offset..end)
-                    .filter_map(|j| encoded.get(j))
-                    .collect();
-                let bit = self.decode_bit(&block);
-                byte |= bit << (7 - bit_idx);
-            }
-            result.push(byte);
+    fn fits(&self, byte_count: usize, len: usize) -> bool {
+        byte_count
+            .checked_mul(8)
+            .and_then(|bits| bits.checked_mul(self.block_size))
+            .is_some_and(|needed| needed <= len)
+    }
+
+    /// Decode `byte_count` bytes, or `None` if the carrier is too short.
+    pub fn decode(&self, encoded: &TernarySequence, byte_count: usize) -> Option<Vec<u8>> {
+        if !self.fits(byte_count, encoded.len()) {
+            return None;
         }
-        result
+        let bits: Vec<u8> = encoded
+            .trits
+            .chunks(self.block_size)
+            .take(byte_count * 8)
+            .map(|block| self.decode_bit(block))
+            .collect();
+        Some(
+            bits.chunks(8)
+                .map(|c| c.iter().fold(0, |byte, &bit| (byte << 1) | bit))
+                .collect(),
+        )
     }
 }
 
@@ -445,14 +438,16 @@ pub struct SpreadSpectrum {
 
 impl SpreadSpectrum {
     pub fn new(key: Vec<usize>, chip_rate: usize) -> Self {
-        SpreadSpectrum { key, chip_rate: chip_rate.max(1) }
+        SpreadSpectrum {
+            key,
+            chip_rate: chip_rate.max(1),
+        }
     }
 
     /// Generate a pseudo-random ternary sequence from the key
     pub fn generate_pattern(&self, length: usize) -> Vec<Trit> {
         let mut pattern = Vec::with_capacity(length);
-        for i in 0..length {
-            let key_byte = self.key[i % self.key.len()];
+        for (i, &key_byte) in self.key.iter().cycle().take(length).enumerate() {
             let val = (key_byte.wrapping_add(i)).wrapping_mul(31) % 3;
             pattern.push(Trit::from_digit(val as u8).unwrap_or(Trit::Zero));
         }
@@ -462,67 +457,67 @@ impl SpreadSpectrum {
     /// Encode a bit using direct sequence spread spectrum
     pub fn encode_bit(&self, bit: u8, pattern: &[Trit]) -> Vec<Trit> {
         let sign = if bit == 1 { 1i8 } else { -1i8 };
-        pattern.iter().map(|&t| {
-            let v = t.to_i8() * sign;
-            Trit::from_i8(v.clamp(-1, 1)).unwrap_or(Trit::Zero)
-        }).collect()
+        pattern
+            .iter()
+            .map(|&t| {
+                let v = t.to_i8() * sign;
+                Trit::from_i8(v.clamp(-1, 1)).unwrap_or(Trit::Zero)
+            })
+            .collect()
     }
 
     /// Decode a bit using correlation with the pattern
     pub fn decode_bit(&self, encoded: &[Trit], pattern: &[Trit]) -> u8 {
-        let correlation: i64 = encoded.iter().zip(pattern.iter())
+        let correlation: i64 = encoded
+            .iter()
+            .zip(pattern.iter())
             .map(|(&e, &p)| e.to_i8() as i64 * p.to_i8() as i64)
             .sum();
-        if correlation > 0 { 1 } else { 0 }
+        if correlation > 0 {
+            1
+        } else {
+            0
+        }
     }
 
     /// Encode data into carrier
     pub fn encode(&self, carrier: &TernarySequence, data: &[u8]) -> Option<TernarySequence> {
-        let bits_needed = data.len() * 8;
-        let needed = bits_needed * self.chip_rate;
-        if needed > carrier.len() {
-            return None;
-        }
-
+        let pattern = self.usable_pattern(data.len(), carrier.len())?;
         let mut trits = carrier.trits.clone();
-        let pattern = self.generate_pattern(self.chip_rate);
-
-        for (byte_idx, &byte) in data.iter().enumerate() {
-            for bit_idx in 0..8 {
-                let bit = (byte >> (7 - bit_idx)) & 1;
-                let encoded_bit = self.encode_bit(bit, &pattern);
-                let offset = (byte_idx * 8 + bit_idx) * self.chip_rate;
-                for (j, trit) in encoded_bit.iter().enumerate() {
-                    if offset + j < trits.len() {
-                        trits[offset + j] = *trit;
-                    }
-                }
-            }
+        let bits = data
+            .iter()
+            .flat_map(|&byte| (0..8).rev().map(move |shift| (byte >> shift) & 1));
+        for (chunk, bit) in trits.chunks_mut(self.chip_rate).zip(bits) {
+            chunk.copy_from_slice(&self.encode_bit(bit, &pattern));
         }
         Some(TernarySequence::new(trits))
     }
 
-    /// Decode data from encoded sequence
-    pub fn decode(&self, encoded: &TernarySequence, byte_count: usize) -> Vec<u8> {
-        let pattern = self.generate_pattern(self.chip_rate);
-        let mut result = Vec::with_capacity(byte_count);
-
-        for byte_idx in 0..byte_count {
-            let mut byte = 0u8;
-            for bit_idx in 0..8 {
-                let offset = (byte_idx * 8 + bit_idx) * self.chip_rate;
-                if offset + self.chip_rate > encoded.len() {
-                    break;
-                }
-                let chunk: Vec<Trit> = (offset..offset + self.chip_rate)
-                    .filter_map(|j| encoded.get(j))
-                    .collect();
-                let bit = self.decode_bit(&chunk, &pattern);
-                byte |= bit << (7 - bit_idx);
-            }
-            result.push(byte);
+    /// The chip pattern, if the key can carry `byte_count` bytes in `len` trits:
+    /// the key is not empty, the bytes fit, and the pattern is not all zero.
+    fn usable_pattern(&self, byte_count: usize, len: usize) -> Option<Vec<Trit>> {
+        let needed = byte_count.checked_mul(8)?.checked_mul(self.chip_rate)?;
+        if needed > len || self.chip_rate > len {
+            return None;
         }
-        result
+        let pattern = self.generate_pattern(self.chip_rate);
+        pattern.iter().any(|&t| t != Trit::Zero).then_some(pattern)
+    }
+
+    /// Decode `byte_count` bytes, or `None` where `encode` would refuse.
+    pub fn decode(&self, encoded: &TernarySequence, byte_count: usize) -> Option<Vec<u8>> {
+        let pattern = self.usable_pattern(byte_count, encoded.len())?;
+        let bits: Vec<u8> = encoded
+            .trits
+            .chunks(self.chip_rate)
+            .take(byte_count * 8)
+            .map(|chunk| self.decode_bit(chunk, &pattern))
+            .collect();
+        Some(
+            bits.chunks(8)
+                .map(|c| c.iter().fold(0, |byte, &bit| (byte << 1) | bit))
+                .collect(),
+        )
     }
 }
 
@@ -536,10 +531,10 @@ impl CapacityAnalyzer {
     pub fn max_bytes(seq_len: usize, technique: &str) -> usize {
         match technique {
             "bit" => seq_len / 8,
-            "pattern" => seq_len / 7, // ~7 trits per ASCII char
-            "frequency" => seq_len / 9, // window size 9
+            "pattern" => seq_len / 7,           // ~7 trits per ASCII char
+            "frequency" => seq_len / 22,        // shortest window for any byte
             "statistical" => seq_len / (8 * 4), // block size 4
-            "spread" => seq_len / (8 * 8), // chip rate 8
+            "spread" => seq_len / (8 * 8),      // chip rate 8
             _ => 0,
         }
     }
@@ -552,14 +547,18 @@ impl CapacityAnalyzer {
         (data_len as f64 * 8.0) / modified_trits as f64
     }
 
-    /// Detect if a sequence likely contains hidden data
+    /// How uneven the three values are, from 0 (balanced, or empty) to 1 (all
+    /// one value). This does not detect hidden data by itself.
     pub fn detect_anomaly(seq: &TernarySequence) -> f64 {
+        if seq.is_empty() {
+            return 0.0;
+        }
         let (neg, zero, pos) = StatisticalStego::block_stats(seq.trits());
         // Expected uniform distribution: 0.333 each
         let expected = 1.0 / 3.0;
         let deviation = (neg - expected).abs() + (zero - expected).abs() + (pos - expected).abs();
         // Higher deviation = more likely to contain hidden data
-        deviation / 2.0 // Normalize to 0..1 range
+        deviation * 0.75 // the largest deviation is 4/3
     }
 }
 
@@ -605,7 +604,9 @@ mod tests {
 
     #[test]
     fn test_bit_embedder_encode_decode() {
-        let carrier = TernarySequence::from_i8(&[0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1]);
+        let carrier = TernarySequence::from_i8(&[
+            0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1,
+        ]);
         let embedder = BitEmbedder::new(1);
         let data = vec![0x41]; // 'A'
         let encoded = embedder.encode(&carrier, &data).unwrap();
@@ -623,7 +624,9 @@ mod tests {
 
     #[test]
     fn test_bit_embedder_multiple_bytes() {
-        let carrier = TernarySequence::from_i8(&[0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1]);
+        let carrier = TernarySequence::from_i8(&[
+            0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1,
+        ]);
         let embedder = BitEmbedder::new(1);
         let data = vec![0x48, 0x69]; // "Hi"
         let encoded = embedder.encode(&carrier, &data).unwrap();
@@ -634,18 +637,18 @@ mod tests {
     #[test]
     fn test_pattern_encoder_basic() {
         let encoder = PatternEncoder::new(6);
-        let encoded = encoder.encode("AB");
+        let encoded = encoder.encode("AB").unwrap();
         let decoded = encoder.decode(&encoded);
-        assert_eq!(decoded, "AB");
+        assert_eq!(decoded.as_deref(), Some("AB"));
     }
 
     #[test]
     fn test_pattern_encoder_empty() {
         let encoder = PatternEncoder::new(4);
-        let encoded = encoder.encode("");
+        let encoded = encoder.encode("").unwrap();
         assert_eq!(encoded.len(), 0);
         let decoded = encoder.decode(&encoded);
-        assert_eq!(decoded, "");
+        assert_eq!(decoded.as_deref(), Some(""));
     }
 
     #[test]
@@ -660,19 +663,18 @@ mod tests {
     #[test]
     fn test_frequency_modulator_encode_byte() {
         let modulator = FrequencyModulator::new(6);
-        let trits = modulator.encode_byte(0x41);
+        let trits = modulator.encode_byte(0x15).unwrap();
         assert_eq!(trits.len(), 6);
     }
 
     #[test]
     fn test_frequency_modulator_roundtrip() {
-        let carrier = TernarySequence::from_i8(&[0; 36]);
-        let modulator = FrequencyModulator::new(9);
+        let carrier = TernarySequence::from_i8(&[0; 88]);
+        let modulator = FrequencyModulator::new(22);
         let data = vec![0x41, 0x42, 0x43, 0x00];
         let encoded = modulator.encode(&carrier, &data).unwrap();
         let decoded = modulator.decode(&encoded, 4);
-        // The roundtrip should preserve the decode
-        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded, Some(data));
     }
 
     #[test]
@@ -709,7 +711,7 @@ mod tests {
         let data = vec![0xAB];
         let encoded = stego.encode(&carrier, &data).unwrap();
         let decoded = stego.decode(&encoded, 1);
-        assert_eq!(decoded, data);
+        assert_eq!(decoded, Some(data));
     }
 
     #[test]
@@ -740,7 +742,7 @@ mod tests {
         let data = vec![0x48];
         let encoded = ss.encode(&carrier, &data).unwrap();
         let decoded = ss.decode(&encoded, 1);
-        assert_eq!(decoded, data);
+        assert_eq!(decoded, Some(data));
     }
 
     #[test]
@@ -759,11 +761,13 @@ mod tests {
     #[test]
     fn test_detect_anomaly_uniform() {
         // Create a perfectly uniform sequence
-        let trits: Vec<Trit> = (0..99).map(|i| match i % 3 {
-            0 => Trit::Neg,
-            1 => Trit::Zero,
-            _ => Trit::Pos,
-        }).collect();
+        let trits: Vec<Trit> = (0..99)
+            .map(|i| match i % 3 {
+                0 => Trit::Neg,
+                1 => Trit::Zero,
+                _ => Trit::Pos,
+            })
+            .collect();
         let seq = TernarySequence::new(trits);
         let anomaly = CapacityAnalyzer::detect_anomaly(&seq);
         assert!(anomaly < 0.1); // Should be low for uniform
@@ -775,5 +779,82 @@ mod tests {
         let seq = TernarySequence::new(trits);
         let anomaly = CapacityAnalyzer::detect_anomaly(&seq);
         assert!(anomaly > 0.5); // Should be high for biased
+    }
+
+    fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut s = seed;
+        move |n| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        }
+    }
+
+    #[test]
+    fn test_every_codec_roundtrips_or_refuses() {
+        let mut r = rng(17);
+        for _ in 0..600 {
+            let carrier: Vec<i8> = (0..600).map(|_| r(3) as i8 - 1).collect();
+            let carrier = TernarySequence::from_i8(&carrier);
+            let data: Vec<u8> = (0..r(3) + 1).map(|_| r(256) as u8).collect();
+
+            let block = r(9) as usize;
+            let st = StatisticalStego::new(block);
+            let enc = st.encode(&carrier, &data).unwrap();
+            assert_eq!(st.decode(&enc, data.len()).unwrap(), data, "block {block}");
+
+            let window = r(40) as usize + 3;
+            let fm = FrequencyModulator::new(window);
+            let fits = data
+                .iter()
+                .all(|&b| (b as usize) < (window + 1) * (window + 2) / 2);
+            match fm.encode(&carrier, &data) {
+                Some(enc) => assert_eq!(fm.decode(&enc, data.len()).unwrap(), data),
+                None => assert!(!fits || data.len() * window > carrier.len()),
+            }
+
+            let chips = r(8) as usize + 1;
+            let key: Vec<usize> = (0..r(3) + 1).map(|_| r(100) as usize).collect();
+            let ss = SpreadSpectrum::new(key, chips);
+            if let Some(enc) = ss.encode(&carrier, &data) {
+                assert_eq!(ss.decode(&enc, data.len()).unwrap(), data);
+            } else {
+                assert!(ss.generate_pattern(chips).iter().all(|&t| t == Trit::Zero));
+            }
+        }
+    }
+
+    #[test]
+    fn test_pattern_encoder_refuses_what_it_cannot_hold() {
+        let small = PatternEncoder::new(4);
+        assert!(small.encode("z").is_none());
+        for len in [13, 40, usize::MAX] {
+            let p = PatternEncoder::new(len);
+            let enc = p.encode("z\u{10FFFF}").unwrap();
+            assert_eq!(p.decode(&enc).as_deref(), Some("z\u{10FFFF}"));
+        }
+        let cut = TernarySequence::from_i8(&[0, 1, 0]);
+        assert!(small.decode(&cut).is_none());
+        let carrier = TernarySequence::from_i8(&[0; 8]);
+        assert!(small.stego_encode(&carrier, "A", &[0, 1, 2, 9]).is_none());
+        assert!(small.stego_encode(&carrier, "A", &[0, 1, 2, 2]).is_none());
+    }
+
+    #[test]
+    fn test_impossible_parameters_are_errors() {
+        let carrier = TernarySequence::from_i8(&[0; 64]);
+        let none = SpreadSpectrum::new(vec![], 4);
+        assert!(none.encode(&carrier, &[1]).is_none());
+        assert!(none.decode(&carrier, 1).is_none());
+        let huge = SpreadSpectrum::new(vec![0], usize::MAX);
+        assert!(huge.encode(&carrier, &[]).is_none());
+        assert!(huge.decode(&carrier, 1).is_none());
+        assert!(BitEmbedder::new(1).decode(&carrier, usize::MAX).is_none());
+        let stat = StatisticalStego::new(usize::MAX);
+        assert!(stat.encode(&carrier, &[1]).is_none());
+        assert!(stat.decode(&carrier, usize::MAX).is_none());
+        let empty = TernarySequence::new(vec![]);
+        assert_eq!(CapacityAnalyzer::detect_anomaly(&empty), 0.0);
     }
 }
